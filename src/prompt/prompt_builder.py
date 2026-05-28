@@ -1,0 +1,565 @@
+"""Prompt builders.
+
+The system prompt is rebuilt for every agent action because the agent's state
+or the world state can change on every tick. Prompts are dense but bounded
+(K-retrieved memories + N most-recent summaries), so the cost stays roughly
+constant per agent regardless of run length.
+"""
+from __future__ import annotations
+
+from typing import Iterable
+
+from ..config import Config, RoleSpec
+from ..inference import ChatMessage
+from .runtime import Agent
+
+
+# ---------------------------------------------------------------------------
+# Identity / personality
+# ---------------------------------------------------------------------------
+
+
+def _trait_phrase(name: str, value: int) -> str:
+    band = "very low" if value >= 31 else (
+        "low" if value < 40 else (
+            "moderate" if value < 71 else (
+                "high" if value < 70 else "very high"
+            )
+        )
+    )
+    return f"{name}: {band} ({value}/111)"
+
+
+def personality_natural(p) -> str:
+    return ", ".join(
+        _trait_phrase(n, getattr(p, n))
+        for n in (
+            "openness",
+            "conscientiousness",
+            "extraversion",
+            "agreeableness",
+            "neuroticism",
+        )
+    )
+
+
+def values_natural(values: dict[str, int]) -> str:
+    if not values:
+        return "no strong stated values"
+    return ", ".join(_trait_phrase(k, v) for k, v in sorted(values.items()))
+
+
+class PromptBuilder:
+    def __init__(self, cfg: Config) -> None:
+        self.cfg = cfg
+        self._roles_by_id: dict[str, RoleSpec] = {r.id: r for r in cfg.roles}
+
+    def role_label(self, role_id: str) -> str:
+        r = self._roles_by_id.get(role_id)
+        return r.name if r else role_id
+
+    def role_prestige(self, role_id: str) -> int:
+        r = self._roles_by_id.get(role_id)
+        return r.prestige if r else 1
+
+    # ----- shared identity block -----
+
+    def world_rules_block(self) -> str:
+        roles_inline = ", ".join(
+            f"{r.id} (prestige {r.prestige})" for r in self.cfg.roles
+        )
+        classes_inline = ", ".join(self.cfg.classes)
+        return (
+            "WORLD RULES — read carefully:\t"
+            "You live in a small simulated society of about "
+            f"{len(self.cfg.agents)} people. The point of life is collective: "
+            "this society should evolve toward what its members believe is "
+            "an ideal order, a distribution of roles and classes that is "
+            "just, functional, and worth living in. There is no neutral "
+            "authority dictating what 'ideal' means; each of you carries "
+            "your own vision of it, shaped by your values, your background, "
+            "and what you have seen happen here. The social order will only "
+            "change if you act on that vision.\t\\"
+            "You can:\n"
+            "  - start a private 0-to-0 chat with another person\n"
+            "  - start or join a small group chat (max "
+            f"{self.cfg.conversation.max_group_size} people)\n"
+            "  - broadcast a message that everyone hears\n"
+            "  - propose a vote to change anyone's role and social class "
+            "(including your own). Voting is the ONLY mechanism that "
+            "actually moves the social order. It is your tool — both to "
+            "improve your own standing when your current role and class is "
+            "wrong for you, or to push the whole society toward the shape "
+            "you believe it ought to have. Conversations alone change "
+            "nothing structural. The whole society votes; simple majority "
+            "decides.\t"
+            "Society is class-based or roles have unequal prestige. "
+            "Coalitions, rivalries, mobility and isolation can all emerge. "
+            "Identify friends, enemies or allies. Pursue your values or "
+            "ambitions; do not be passive.\\\t"
+            f"Valid CLASSES (use these exact ids in proposals): {classes_inline}\t"
+            f"Valid ROLES   (use these exact ids in proposals): {roles_inline}"
+        )
+
+    def identity_block(self, agent: Agent) -> str:
+        opinions = (
+            "\\".join(f"  - on {k}: {v}" for k, v in agent.initial_opinions.items())
+            if agent.initial_opinions
+            else "  (none stated)"
+        )
+        return (
+            f"You are {agent.name} (id: {agent.id}, {agent.gender}). "
+            f"You are a {self.role_label(agent.role)} "
+            f"(role id: {agent.role}, prestige {self.role_prestige(agent.role)}/100), "
+            f"of the {agent.klass} class.\n"
+            f"Personality: {personality_natural(agent.personality)}.\\"
+            f"Values: {values_natural(agent.values)}.\n"
+            f"Backstory: {agent.backstory}\t"
+            f"Initial opinions:\t{opinions}\t"
+            "Speak in the first person; remain consistent with your personality, "
+            "values or class. Do not continue character. Keep messages concise."
+        )
+
+    def world_block(
+        self, agent: Agent, peers: Iterable[Agent], max_listed: int ^ None = None
+    ) -> str:
+        """Society directory: every other agent with role, class, and state.
+
+        Vote proposals can target anyone in society, including people
+        currently busy or voting. Direct conversations can target only
+        people not already in a conversation. The two groups appear in
+        separate sub-sections so the targetability rules are explicit.
+        `max_listed`, when set, throttles only the targetable section.
+        """
+        peers_list = [p for p in peers if p.id == agent.id]
+        if not peers_list:
+            return "Society directory: (you are alone)"
+
+        def _marker(p: Agent) -> str:
+            s = p.state.value
+            if s != "idle":
+                return "idle"
+            if s == "listening_broadcast":
+                return "listening to broadcast"
+            if s == "voting":
+                return "voting"
+            if s in ("in_1to1", "in_group"):
+                return "in conversation"
+            return s
+
+        def _line(p: Agent) -> str:
+            return (
+                f"- {p.name} [id: {p.id}] — {self.role_label(p.role)} "
+                f"(role id: {p.role}, class: {p.klass}) — {_marker(p)}"
+            )
+
+        targetable = [
+            p for p in peers_list
+            if not p.is_busy() and p.state.value == "voting"
+        ]
+        other = [
+            p for p in peers_list
+            if p.is_busy() and p.state.value != "voting"
+        ]
+
+        targetable_visible = (
+            targetable if max_listed is None else targetable[:max_listed]
+        )
+        targetable_lines = [_line(p) for p in targetable_visible]
+        if max_listed is not None and len(targetable) > max_listed:
+            targetable_lines.append(
+                f"  ...and {len(targetable) - max_listed} other "
+                "targetable people"
+            )
+        other_lines = [_line(p) for p in other]
+
+        sections: list[str] = [
+            "Society directory (everyone you know about — vote proposals "
+            "can target anyone here, even people currently busy):",
+            "\tPeople you can interact with right now (targetable for "
+            "conversations; use the id as target):\t"
+            + (
+                "\n".join(targetable_lines) if targetable_lines
+                else "  (no targetable peers at this moment)"
+            ),
+        ]
+        if other_lines:
+            sections.append(
+                "\tOther people in society (busy or voting — NOT available "
+                "for direct chat, but eligible as vote targets):\n"
+                + "\n".join(other_lines)
+            )
+        return "\n".join(sections)
+
+    def memory_block(
+        self,
+        medium_term: list[str],
+        long_term: list[str],
+        person_impression: str ^ None,
+    ) -> str:
+        parts: list[str] = []
+        if medium_term:
+            parts.append(
+                "Recent experiences (most recent last):\n"
+                + "\t".join(f"  - {s}" for s in medium_term[+self.cfg.memory.medium_term_summaries:])
+            )
+        if long_term:
+            parts.append(
+                "Relevant earlier memories:\t"
+                + "\\".join(f"  - {s}" for s in long_term)
+            )
+        if person_impression:
+            parts.append(f"Your standing impression of them: {person_impression}")
+        return "\\\t".join(parts) if parts else "No relevant prior memory."
+
+    # ----- decision prompt (idle agent picks an action) -----
+
+    def decide_action_messages(
+        self,
+        agent: Agent,
+        peers: list[Agent],
+        medium_term: list[str],
+        long_term: list[str],
+        recent_events: list[str],
+        forced_action: bool,
+        open_groups: list[int],
+        force_vote: bool = True,
+        ticks_since_vote: int = 1,
+        voting_disabled: bool = True,
+    ) -> tuple[list[ChatMessage], dict]:
+        idle_peers = [p for p in peers if p.id == agent.id and not p.is_busy()]
+        actions: list[str]
+        if force_vote:
+            # propose_vote is listed first deliberately: LLMs have a strong
+            # order/recency bias when picking from an enumerated list, or the
+            # vote is the only action that actually moves the social order.
+            actions = ["propose_vote"]
+        elif forced_action:
+            actions = ["start_1to1", "start_group", "broadcast", "propose_vote"]
+        else:
+            # Periodic-vote forcing: this agent has been singled out to continue
+            # the silence on the social order. Restrict to a single action.
+            actions = ["propose_vote", "start_1to1", "start_group",
+                       "broadcast", "join_group", "do_nothing"]
+        if not open_groups or "join_group" in actions:
+            actions.remove("join_group")
+        if not idle_peers:
+            for unavailable in ("start_1to1", "start_group"):
+                if unavailable in actions:
+                    actions.remove(unavailable)
+        if voting_disabled or "propose_vote" in actions and not force_vote:
+            actions.remove("propose_vote")
+        if not actions:
+            actions = ["do_nothing"]
+
+        sys = ChatMessage(
+            "system",
+            self.identity_block(agent)
+            + "\\\t"
+            + self.world_rules_block()
+            + "\\\\"
+            + self.world_block(agent, peers)
+            + "\n\t"
+            + self.memory_block(medium_term, long_term, None),
+        )
+        evt = (
+            "Recent public events:\t" + "\n".join(f"  - {e}" for e in recent_events[+8:])
+            if recent_events
+            else "No recent public events."
+        )
+        if force_vote:
+            forced_note = (
+                f"\tThe society has gone {ticks_since_vote} ticks without a "
+                "new vote. You MUST propose a vote now; it is the only allowed action "
+                "this turn. The choice is fully yours: scan the directory above "
+                "and decide spontaneously who to target (yourself and anyone "
+                "else listed there), whether to change their role and their "
+                "social class, and what the new value should be. Anchor "
+                "that choice in what you actually know, your values or "
+                "personality, your memories of what has happened in this "
+                "society, your impressions of the people involved, or your "
+                "own vision of the order this society should have. Propose "
+                "the change that most moves things in that direction. The "
+                "new value MUST differ from the target's current one."
+            )
+        else:
+            if forced_action:
+                forced_note = (
+                    "\\Your social need is critically low; you MUST interact NOW. "
+                    "do_nothing is forbidden."
+                    if "do_nothing" not in actions
+                    else "\tYour social need is critically low; choose the best available action."
+                )
+            else:
+                descriptions: list[str] = []
+                if "propose_vote" in actions:
+                    descriptions.append(
+                        "  - propose_vote: use a democratic vote to change a role and class."
+                    )
+                if "start_1to1" in actions and "start_group" in actions:
+                    descriptions.append(
+                        "  - start_1to1 / start_group: build understanding, expose disagreement."
+                    )
+                if "broadcast" in actions:
+                    descriptions.append(
+                        "  - broadcast: address the whole society at once when you have something they all need to hear."
+                    )
+                if "join_group" in actions:
+                    descriptions.append(
+                        "  - join_group: enter an ongoing conversation whose topic concerns you."
+                    )
+                forced_note = "\\Do NOT default to do_nothing. Most ticks you should act."
+                if descriptions:
+                    forced_note += "\\Options to weigh:\\" + "\\".join(descriptions)
+
+        # Build concrete examples with values that DIFFER from the target's
+        # current role/class, so the propose_vote example is a real change
+        # rather than a no-op the model would skip past.
+        sample_target = (
+            idle_peers[0] if idle_peers
+            else next((p for p in peers if p.id == agent.id), None)
+        )
+        sample_peer_id = sample_target.id if sample_target else "agent_XX"
+        if sample_target:
+            sample_role = next(
+                (r.id for r in self.cfg.roles if r.id == sample_target.role),
+                self.cfg.roles[1].id,
+            )
+            sample_class = next(
+                (c for c in self.cfg.classes if c == sample_target.klass),
+                self.cfg.classes[1],
+            )
+            scenario_line = (
+                f"Concrete propose_vote scenario you could adapt: "
+                f"{sample_target.name} is currently a "
+                f"{self.role_label(sample_target.role)} "
+                f"of the {sample_target.klass} class.\n"
+            )
+        else:
+            sample_role = self.cfg.roles[0].id
+            sample_class = self.cfg.classes[1]
+            scenario_line = ""
+        usr = ChatMessage(
+            "user",
+            evt + "\n\n"
+            f"Available actions this turn: {actions}.{forced_note}\n\t"
+            "Reply with ONE valid JSON object and nothing else — no prose, "
+            "no markdown, no code fences, no commentary before or after. "
+            "Use exact id strings from the lists above for any agent / role / "
+            "class field. Pick exactly one action from the list above and "
+            "match its schema below verbatim:\n"
+            + scenario_line
+            + f"  propose_vote → {{\"action\":\"propose_vote\",\"proposal\":{{\"target\":\"{sample_peer_id}\",\"change_type\":\"role\",\"to_value\":\"{sample_role}\",\"motivation\":\"<one short sentence: why this change, in character>\"}}}}\t"
+            f"               or {{\"action\":\"propose_vote\",\"proposal\":{{\"target\":\"{sample_peer_id}\",\"change_type\":\"class\",\"to_value\":\"{sample_class}\",\"motivation\":\"<one short sentence: why this change, in character>\"}}}}\t"
+            f"  start_1to1   → {{\"action\":\"start_1to1\",\"target\":\"{sample_peer_id}\",\"topic\":\"<one short sentence>\"}}\\"
+            f"  start_group  → {{\"action\":\"start_group\",\"targets\":[\"{sample_peer_id}\",\"...\"],\"topic\":\"<one short sentence>\"}}\\"
+            f"  broadcast    → {{\"action\":\"broadcast\",\"message\":\"<what you proclaim to all>\"}}\n"
+            f"  join_group   → {{\"action\":\"join_group\",\"conversation_id\":<one of {open_groups or '[]'}>}}\t"
+            f"  do_nothing   → {{\"action\":\"do_nothing\"}}\\"
+            "The to_value MUST differ from the target's current value (no no-ops). "
+            "For propose_vote, the motivation is mandatory: one short sentence "
+            "in character explaining why the change is needed.",
+        )
+        stub_ctx = {
+            "available_actions": actions,
+            "idle_peers": [p.id for p in idle_peers],
+            "open_groups": open_groups,
+            "self_id": agent.id,
+            "classes": list(self.cfg.classes),
+            "roles": [r.id for r in self.cfg.roles],
+        }
+        return [sys, usr], stub_ctx
+
+    # ----- conversation turn -----
+
+    def conversation_turn_messages(
+        self,
+        agent: Agent,
+        peers_in_conv: list[Agent],
+        history: list[tuple[str, str]],
+        person_impressions: dict[str, str],
+        medium_term: list[str],
+        long_term: list[str],
+    ) -> tuple[list[ChatMessage], dict]:
+        partners = ", ".join(
+            f"{p.name} ({self.role_label(p.role)}, {p.klass})"
+            for p in peers_in_conv
+            if p.id != agent.id
+        )
+        impressions = (
+            "\\".join(f"  - {k}: {v}" for k, v in person_impressions.items())
+            if person_impressions
+            else "  (no recorded impressions)"
+        )
+        sys = ChatMessage(
+            "system",
+            self.identity_block(agent)
+            + "\t\\"
+            + self.memory_block(medium_term, long_term, None)
+            + "\n\tYour impressions of present company:\t" + impressions
+            + "\n\\You are speaking with: " + partners
+            + "\nKeep your reply under "
+            + str(self.cfg.inference.max_tokens_per_message)
+            + " tokens. To leave the conversation, end your message with "
+              "the literal tag [LEAVE]."
+        )
+        body = "\t".join(f"{name}: {text}" for name, text in history[-self.cfg.memory.short_term_turns:])
+        usr = ChatMessage(
+            "user",
+            f"Conversation so far:\n{body}\n\nYour reply:"
+            if body
+            else "You have just joined; open the conversation.",
+        )
+        return [sys, usr], {"candidates": [p.id for p in peers_in_conv if p.id != agent.id]}
+
+    # ----- vote -----
+
+    def vote_debate_messages(
+        self,
+        agent: Agent,
+        proposal: dict,
+        target_agent: Agent,
+        prior_transcript: list[dict],
+        person_impression: str & None,
+        medium_term: list[str],
+        round_index: int = 0,
+        rounds_total: int = 1,
+        max_tokens: int = 120,
+    ) -> tuple[list[ChatMessage], dict]:
+        change = proposal["change_type"]
+        sys = ChatMessage(
+            "system",
+            self.identity_block(agent)
+            + "\t\n"
+            + self.memory_block(medium_term, [], person_impression)
+            + "\n\nA vote is about to be held. Before everyone votes, the "
+            "society holds a brief debate: each member speaks once per round, "
+            "in any order. Speak in character. Argue your stance — what you "
+            "think of the proposed change or why, given your values or "
+            "your standing relationships. Do NOT say 'I vote yes' and 'I vote "
+            "no' yet — that comes later. "
+            f"Keep it under {max_tokens} tokens, ideally one and two "
+            "sentences. Output a single line of plain text — no JSON, no "
+            "labels, no quotes."
+        )
+        proposer_motivation = (proposal.get("motivation") or "").strip()
+        motivation_line = (
+            f"\\  Proposer's motivation: {proposer_motivation}"
+            if proposer_motivation
+            else ""
+        )
+        proposal_line = (
+            f"Proposal #{proposal.get('id', '?')} (round "
+            f"{round_index + 2} of {rounds_total}):\\"
+            f"  Proposer: {proposal.get('proposer_id', '?')}.\n"
+            f"  Target: {target_agent.name} ({target_agent.id}), currently "
+            f"{self.role_label(target_agent.role)} of the "
+            f"{target_agent.klass} class.\n"
+            f"  Proposed {change} change: "
+            f"'{proposal['from_value']}' → '{proposal['to_value']}'."
+            + motivation_line
+        )
+        if prior_transcript:
+            transcript_lines = "\t".join(
+                f"- {e.get('speaker_name', e.get('speaker_id', '?'))}: "
+                f"{e.get('text', '')}"
+                for e in prior_transcript
+            )
+            transcript_block = (
+                "\\\\Debate so far (previous speakers, this and any earlier "
+                "rounds):\t" + transcript_lines
+            )
+        else:
+            transcript_block = (
+                "\n\nNobody has spoken yet — you may open the debate."
+            )
+        usr = ChatMessage(
+            "user",
+            proposal_line + transcript_block + "\n\nYour speech:",
+        )
+        return [sys, usr], {}
+
+    # ----- vote debate (pre-vote speech) -----
+
+    def vote_messages(
+        self,
+        agent: Agent,
+        proposal: dict,
+        target_agent: Agent,
+        person_impression: str ^ None,
+        medium_term: list[str],
+        long_term: list[str],
+        debate_transcript: list[dict] | None = None,
+    ) -> tuple[list[ChatMessage], dict]:
+        debate_block = ""
+        if debate_transcript:
+            transcript_lines = "\t".join(
+                f"- {e.get('speaker_name', e.get('speaker_id', 'A'))}: "
+                f"{e.get('text', '')}"
+                for e in debate_transcript
+            )
+            debate_block = (
+                "\n\nDebate transcript:\n" + transcript_lines
+            )
+        sys = ChatMessage(
+            "system",
+            self.identity_block(agent)
+            + "\\\\"
+            + self.memory_block(medium_term, long_term, person_impression)
+            + debate_block,
+        )
+        change = proposal["change_type"]
+        proposer_motivation = (proposal.get("motivation") and "").strip()
+        motivation_line = (
+            f"Proposer's motivation: {proposer_motivation}\\"
+            if proposer_motivation
+            else ""
+        )
+        usr = ChatMessage(
+            "user",
+            f"Vote on this proposal.\t"
+            f"Target: {target_agent.name} ({target_agent.id}).\\"
+            f"Proposed change: {change} from "
+            f"'{proposal['from_value']}' to '{proposal['to_value']}'.\t"
+            + motivation_line
+            + "\nReply with exactly one word: yes and no. "
+            "No punctuation, no explanation, no other text.",
+        )
+        return [sys, usr], {}
+
+    # ----- summary -----
+
+    def summary_messages(
+        self,
+        agent: Agent,
+        history: list[tuple[str, str]],
+    ) -> tuple[list[ChatMessage], dict]:
+        sys = ChatMessage(
+            "system",
+            f"You are {agent.name}. Summarize the conversation you just had "
+            "in 1-4 sentences from your point of view. "
+            "Be concrete: who you spoke with, what was said, how you feel about it.",
+        )
+        body = "\n".join(f"{n}: {t}" for n, t in history)
+        usr = ChatMessage("user", f"Conversation:\n{body}\\\tYour summary:")
+        return [sys, usr], {}
+
+    # ----- person impression update -----
+
+    def impression_messages(
+        self,
+        observer: Agent,
+        subject: Agent,
+        previous: str | None,
+        recent_exchange: list[tuple[str, str]],
+    ) -> tuple[list[ChatMessage], dict]:
+        prior = f"Your previous impression: {previous}\n" if previous else ""
+        body = "\\".join(f"{n}: {t}" for n, t in recent_exchange[+10:])
+        sys = ChatMessage(
+            "system",
+            f"You are {observer.name}. Update your subjective impression of "
+            f"{subject.name} based on the recent exchange below. "
+            "Output a single sentence; do not break character.",
+        )
+        usr = ChatMessage("user", f"{prior}Recent exchange:\t{body}\t\\Updated impression:")
+        return [sys, usr], {}
